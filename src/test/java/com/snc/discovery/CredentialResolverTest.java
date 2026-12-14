@@ -196,6 +196,163 @@ public class CredentialResolverTest {
         Assert.assertEquals(2, result.size());
     }
 
+    private Map resolveTyped(String id, String type, String vaultPath, String json) throws IOException {
+        stubFor(get(urlEqualTo("/v1/" + vaultPath))
+            .withHeader("accept", containing("application/json"))
+            .willReturn(ok()
+                .withHeader("Content-Type", "application/json")
+                .withHeader("Connection", "close")
+                .withBody(json)));
+
+        CredentialResolver cr = new CredentialResolver(CredentialResolverTest::testProperty);
+        HashMap<String, String> input = new HashMap<>();
+        input.put(CredentialResolver.ARG_ID, id);
+        input.put(CredentialResolver.ARG_TYPE, type);
+        return cr.resolve(input);
+    }
+
+    @Test
+    public void testResolveAzureDynamicCreds() throws IOException {
+        Map result = resolveTyped("azure/creds/my-role?tenant_id=my-tenant", "azure", "azure/creds/my-role",
+            "{'data':{'client_id':'my-client-id','client_secret':'my-client-secret'}}");
+
+        Assert.assertEquals("my-client-id", result.get(CredentialResolver.VAL_CLIENT_ID));
+        Assert.assertEquals("my-client-secret", result.get(CredentialResolver.VAL_SECRET_KEY));
+        Assert.assertEquals("my-tenant", result.get(CredentialResolver.VAL_TENANT_ID));
+        Assert.assertEquals(3, result.size());
+        verify(0, getRequestedFor(urlMatching(".*[?].*")));
+    }
+
+    @Test
+    public void testResolveAzureStaticRole() throws IOException {
+        Map result = resolveTyped("azure/static-creds/my-role?tenant_id=my-tenant", "azure", "azure/static-creds/my-role",
+            "{'data':{'client_id':'my-client-id','client_secret':'my-client-secret','metadata':{'a':'b'}}}");
+
+        Assert.assertEquals("my-client-id", result.get(CredentialResolver.VAL_CLIENT_ID));
+        Assert.assertEquals("my-client-secret", result.get(CredentialResolver.VAL_SECRET_KEY));
+        Assert.assertEquals("my-tenant", result.get(CredentialResolver.VAL_TENANT_ID));
+        Assert.assertEquals(3, result.size());
+    }
+
+    @Test
+    public void testResolveAzureFromKvV2() throws IOException {
+        Map result = resolveTyped("secret/data/azure", "azure", "secret/data/azure",
+            "{'data':{'data':{'client_id':'my-client-id','secret_key':'my-secret','tenant_id':'kv-tenant'}}}");
+
+        Assert.assertEquals("my-client-id", result.get(CredentialResolver.VAL_CLIENT_ID));
+        Assert.assertEquals("my-secret", result.get(CredentialResolver.VAL_SECRET_KEY));
+        Assert.assertEquals("kv-tenant", result.get(CredentialResolver.VAL_TENANT_ID));
+    }
+
+    @Test
+    public void testResolveAzureSshCertType() throws IOException {
+        Map result = resolveTyped("azure/creds/my-role?tenant_id=my-tenant", "azure_ssh_cert", "azure/creds/my-role",
+            "{'data':{'client_id':'my-client-id','client_secret':'my-client-secret'}}");
+
+        Assert.assertEquals("my-client-id", result.get(CredentialResolver.VAL_CLIENT_ID));
+        Assert.assertEquals("my-tenant", result.get(CredentialResolver.VAL_TENANT_ID));
+    }
+
+    @Test
+    public void testResolveAzureDoesNotOutputAwsKeys() throws IOException {
+        Map result = resolveTyped("azure/creds/my-role?tenant_id=my-tenant", "azure", "azure/creds/my-role",
+            "{'data':{'client_id':'my-client-id','client_secret':'my-client-secret'}}");
+
+        Assert.assertNull(result.get(CredentialResolver.VAL_USER));
+        Assert.assertNull(result.get(CredentialResolver.VAL_PSWD));
+    }
+
+    private void stubAzureConfig(String configPath, String json) {
+        stubFor(get(urlEqualTo("/v1/" + configPath))
+            .willReturn(ok()
+                .withHeader("Content-Type", "application/json")
+                .withHeader("Connection", "close")
+                .withBody(json)));
+    }
+
+    @Test
+    public void testResolveAzureTenantFromConfig() throws IOException {
+        stubAzureConfig("azure/config", "{'data':{'tenant_id':'config-tenant','subscription_id':'sub'}}");
+        Map result = resolveTyped("azure/creds/my-role", "azure", "azure/creds/my-role",
+            "{'data':{'client_id':'my-client-id','client_secret':'my-client-secret'}}");
+
+        Assert.assertEquals("config-tenant", result.get(CredentialResolver.VAL_TENANT_ID));
+        Assert.assertEquals("my-client-id", result.get(CredentialResolver.VAL_CLIENT_ID));
+        Assert.assertEquals("my-client-secret", result.get(CredentialResolver.VAL_SECRET_KEY));
+        Assert.assertEquals(3, result.size());
+        verify(1, getRequestedFor(urlEqualTo("/v1/azure/config")));
+    }
+
+    @Test
+    public void testResolveAzureStaticRoleTenantFromConfig() throws IOException {
+        stubAzureConfig("azure/config", "{'data':{'tenant_id':'config-tenant'}}");
+        Map result = resolveTyped("azure/static-creds/my-role", "azure", "azure/static-creds/my-role",
+            "{'data':{'client_id':'my-client-id','client_secret':'my-client-secret'}}");
+
+        Assert.assertEquals("config-tenant", result.get(CredentialResolver.VAL_TENANT_ID));
+    }
+
+    @Test
+    public void testResolveAzureNestedMountReadsConfigFromSameMount() throws IOException {
+        stubAzureConfig("team/azure/config", "{'data':{'tenant_id':'nested-tenant'}}");
+        Map result = resolveTyped("team/azure/creds/my-role", "azure", "team/azure/creds/my-role",
+            "{'data':{'client_id':'my-client-id','client_secret':'my-client-secret'}}");
+
+        Assert.assertEquals("nested-tenant", result.get(CredentialResolver.VAL_TENANT_ID));
+        verify(1, getRequestedFor(urlEqualTo("/v1/team/azure/config")));
+    }
+
+    @Test
+    public void testResolveAzureOverrideSkipsConfigRead() throws IOException {
+        stubAzureConfig("azure/config", "{'data':{'tenant_id':'config-tenant'}}");
+        Map result = resolveTyped("azure/creds/my-role?tenant_id=override-tenant", "azure", "azure/creds/my-role",
+            "{'data':{'client_id':'my-client-id','client_secret':'my-client-secret'}}");
+
+        Assert.assertEquals("override-tenant", result.get(CredentialResolver.VAL_TENANT_ID));
+        verify(0, getRequestedFor(urlEqualTo("/v1/azure/config")));
+    }
+
+    @Test
+    public void testResolveAzureNonEnginePathDoesNotReadConfig() throws IOException {
+        resolveTyped("secret/data/azure", "azure", "secret/data/azure",
+            "{'data':{'data':{'client_id':'my-client-id','secret_key':'my-secret','tenant_id':'kv-tenant'}}}");
+
+        verify(1, getRequestedFor(anyUrl()));
+    }
+
+    @Test
+    public void testResolveAzureConfigReadFailureDoesNotReadCreds() {
+        stubFor(get(urlEqualTo("/v1/azure/config"))
+            .willReturn(aResponse().withStatus(403)
+                .withHeader("Content-Type", "application/json")
+                .withHeader("Connection", "close")
+                .withBody("{\"errors\":[\"permission denied\"]}")));
+
+        Exception exception = Assert.assertThrows(IOException.class, () -> resolveTyped(
+            "azure/creds/my-role", "azure", "azure/creds/my-role",
+            "{'data':{'client_id':'my-client-id','client_secret':'my-client-secret'}}"));
+        Assert.assertTrue(exception.getMessage().contains("Failed to read Azure tenant_id from azure/config"));
+        Assert.assertTrue(exception.getMessage().contains("permission denied"));
+        verify(0, getRequestedFor(urlEqualTo("/v1/azure/creds/my-role")));
+    }
+
+    @Test
+    public void testResolveAzureConfigWithoutTenantId() {
+        stubAzureConfig("azure/config", "{'data':{'subscription_id':'sub'}}");
+        Exception exception = Assert.assertThrows(RuntimeException.class, () -> resolveTyped(
+            "azure/creds/my-role", "azure", "azure/creds/my-role",
+            "{'data':{'client_id':'my-client-id','client_secret':'my-client-secret'}}"));
+        Assert.assertTrue(exception.getMessage().contains("Expected 'tenant_id' field for credential type azure"));
+    }
+
+    @Test
+    public void testResolveAzureMissingSecret() {
+        Exception exception = Assert.assertThrows(RuntimeException.class, () -> resolveTyped(
+            "azure/creds/my-role?tenant_id=my-tenant", "azure", "azure/creds/my-role",
+            "{'data':{'client_id':'my-client-id'}}"));
+        Assert.assertTrue(exception.getMessage().contains("Expected 'secret_key' field for credential type azure"));
+    }
+
     @Test
     public void testResolveSnmpV3Fields() throws IOException {
         Map result = setupAndResolve("kv/snmpv3-creds", "{'data':{'username':'snmpv3-user','authprotocol':'the-authprotocol','authkey':'the-authkey','privprotocol':'the-privprotocol','privkey':'the-privkey'}}");
@@ -235,6 +392,9 @@ public class CredentialResolverTest {
         input.put(CredentialResolver.VAL_PRIVPROTO, "");
         input.put(CredentialResolver.VAL_PRIVKEY, "");
         input.put(CredentialResolver.VAL_BEARER, "");
+        input.put(CredentialResolver.VAL_CLIENT_ID, "");
+        input.put(CredentialResolver.VAL_SECRET_KEY, "");
+        input.put(CredentialResolver.VAL_TENANT_ID, "");
         for (CredentialResolver.CredentialType type : CredentialResolver.CredentialType.values()) {
             // No validation errors expected
             cr.validateResult(input, type);

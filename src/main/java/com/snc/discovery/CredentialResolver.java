@@ -24,6 +24,8 @@ import java.net.URISyntaxException;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.util.function.Function;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 public class CredentialResolver {
     private static final CloseableHttpClient defaultHTTPClient = HttpClients.createDefault();
@@ -67,6 +69,9 @@ public class CredentialResolver {
     public static final String VAL_PRIVKEY = "privkey"; // the string privacy key for the credential
     public static final String VAL_CONTEXTNAME = "contextname"; // the string context name for the credential
     public static final String VAL_BEARER = "bearer_token"; // the string bearer token for the credential
+    public static final String VAL_CLIENT_ID = "client_id"; // the string Azure application (client) ID for the credential
+    public static final String VAL_SECRET_KEY = "secret_key"; // the string Azure client secret for the credential
+    public static final String VAL_TENANT_ID = "tenant_id"; // the string Azure tenant ID for the credential
     public static final String PROP_ADDRESS = "mid.external_credentials.vault.address"; // The address of Vault Agent, as resolvable from the MID server
     public static final String PROP_CA = "mid.external_credentials.vault.ca"; // The custom CA to trust in PEM format
     public static final String PROP_TLS_SKIP_VERIFY = "mid.external_credentials.vault.tls_skip_verify"; // Whether to skip TLS verification
@@ -90,31 +95,50 @@ public class CredentialResolver {
 
         String id = (String) args.get(ARG_ID);
 
-        String body = send(buildRequestBase(id, vaultAddress), vaultCA, tlsSkipVerify);
+        CredentialType type = lookupByName((String) args.get(ARG_TYPE));
+
+        // The tenant is resolved before the credentials are read, so a failed config read
+        // never leaves behind a newly issued dynamic secret.
+        String tenant = null;
+        String tenantSource = null;
+        if (isAzure(type)) {
+            tenant = extractQueryParam(id, "tenant_id");
+            tenantSource = "credential id";
+            if (tenant == null) {
+                tenant = readAzureTenantFromConfig(id, vaultAddress, vaultCA, tlsSkipVerify);
+                tenantSource = "azure config";
+            }
+        }
+
+        String body = send(buildRequestBase(id, vaultAddress, type), vaultCA, tlsSkipVerify);
         System.err.println("Successfully queried Vault for credential id: "+id);
 
-        Map<String, String> result = extractKeys(body);
+        Map<String, String> result = isAzure(type) ? extractAzureKeys(body, tenant, tenantSource) : extractKeys(body);
         // Hack to allow configuration of the principal for ssh-certificates within ServiceNow
         if (id.contains(SSH_CERT_ISSUE_PATH)) {
-            String user = extractUser(id);
+            String user = extractQueryParam(id, "user");
             if (user != null) {
                 result.put(VAL_USER, user);
             }
         }
 
-        CredentialType type = lookupByName((String) args.get(ARG_TYPE));
         validateResult(result, type);
         return result;
     }
 
-    private HttpRequestBase buildRequestBase(String id, String vaultAddress) {
+    private HttpRequestBase buildRequestBase(String id, String vaultAddress, CredentialType type) {
+        if (isAzure(type)) {
+            // ?tenant_id= is consumed by the resolver only, so it is stripped from the Vault URL.
+            return new HttpGet(vaultAddress + "/v1/" + stripQuery(id));
+        }
+
         if (id.contains(SSH_CERT_ISSUE_PATH)) {
             // The ?user= param is consumed by the resolver only, so it is stripped
             // from the Vault URL to keep it out of Vault's audit log request_uri.
             HttpEntityEnclosingRequestBase post = new HttpPost(vaultAddress + "/v1/" + stripQuery(id));
             // Extract valid_principals from the ?user= query param so Vault knows
             // which principal to issue the certificate for.
-            String principal = extractUser(id);
+            String principal = extractQueryParam(id, "user");
             JsonObject payload = new JsonObject();
             if (principal != null) {
                 payload.addProperty("valid_principals", principal);
@@ -132,12 +156,12 @@ public class CredentialResolver {
         return q == -1 ? id : id.substring(0, q);
     }
 
-    // Parses the ?user= query parameter out of a Credential ID, or null if absent.
-    private static String extractUser(String id) {
+    // Parses a query parameter out of a Credential ID, or null if absent.
+    private static String extractQueryParam(String id, String name) {
         try {
             List<NameValuePair> params = URLEncodedUtils.parse(new URI(id), StandardCharsets.UTF_8);
             for (NameValuePair param : params) {
-                if (param.getName().equals("user")) {
+                if (param.getName().equals(name)) {
                     return param.getValue();
                 }
             }
@@ -217,8 +241,11 @@ public class CredentialResolver {
         return body;
     }
 
-    private Map<String, String> extractKeys(String vaultResponse) {
-        Gson gson = new Gson();
+    private static boolean isAzure(CredentialType type) {
+        return type == CredentialType.azure || type == CredentialType.azure_ssh_cert;
+    }
+
+    private JsonObject extractData(String vaultResponse) {
         VaultSecret secret = gson.fromJson(vaultResponse, VaultSecret.class);
         JsonObject data = secret.getData();
 
@@ -234,6 +261,68 @@ public class CredentialResolver {
                 // If it's not a JsonObject, then it's not kv-v2 and we use the top-level "Data" field.
             }
         }
+
+        return data;
+    }
+
+    // Matches the creds and static-creds paths of an Azure secrets engine mount, capturing the mount path.
+    private static final Pattern AZURE_ENGINE_PATH = Pattern.compile("^(.+)/(?:static-creds|creds)/[^/]+/?$");
+
+    // azure/creds and azure/static-creds return client_id and client_secret but not tenant_id.
+    // The tenant is read from the mount's config endpoint, unless the Credential ID supplies it
+    // with ?tenant_id=. Paths outside an Azure engine mount (e.g. KV) have no config to read.
+    private String readAzureTenantFromConfig(String id, String vaultAddress, String vaultCA, boolean tlsSkipVerify) throws IOException {
+        Matcher matcher = AZURE_ENGINE_PATH.matcher(stripQuery(id));
+        if (!matcher.matches()) {
+            return null;
+        }
+
+        String configPath = matcher.group(1) + "/config";
+        String body;
+        try {
+            body = send(new HttpGet(vaultAddress + "/v1/" + configPath), vaultCA, tlsSkipVerify);
+        } catch (HttpResponseException e) {
+            throw new HttpResponseException(e.getStatusCode(),
+                String.format("Failed to read Azure tenant_id from %s: %s", configPath, e.getMessage()));
+        }
+        System.err.println("Successfully queried Vault for Azure config: " + configPath);
+
+        return valueAndSourceFromData(extractData(body), "tenant_id").value;
+    }
+
+    // Azure's MID credential keys are used as is (the MID does not translate them).
+    // The tenant comes from the Credential ID or the Azure config; failing both, from the secret itself.
+    private Map<String, String> extractAzureKeys(String vaultResponse, String tenant, String tenantSource) {
+        JsonObject data = extractData(vaultResponse);
+
+        ValueAndSource clientId = valueAndSourceFromData(data, "client_id");
+        ValueAndSource secretKey = valueAndSourceFromData(data, "client_secret", "secret_key");
+        ValueAndSource tenantId = valueAndSourceFromData(data, "tenant_id");
+        if (tenant == null) {
+            tenant = tenantId.value;
+            tenantSource = tenantId.source;
+        }
+
+        System.err.printf("Setting values from fields %s=%s, %s=%s, %s=%s%n",
+                VAL_CLIENT_ID, clientId.source,
+                VAL_SECRET_KEY, secretKey.source,
+                VAL_TENANT_ID, tenantSource);
+
+        HashMap<String, String> result = new HashMap<>();
+        if (clientId.value != null) {
+            result.put(VAL_CLIENT_ID, clientId.value);
+        }
+        if (secretKey.value != null) {
+            result.put(VAL_SECRET_KEY, secretKey.value);
+        }
+        if (tenant != null) {
+            result.put(VAL_TENANT_ID, tenant);
+        }
+        return result;
+    }
+
+    private Map<String, String> extractKeys(String vaultResponse) {
+        JsonObject data = extractData(vaultResponse);
 
         // access_key for AWS secret engine
         ValueAndSource username = valueAndSourceFromData(data, "access_key", "username");
@@ -342,7 +431,9 @@ public class CredentialResolver {
         infoblox                            (new String[]{VAL_USER, VAL_PKEY}),
         api_key                             (new String[]{VAL_USER, VAL_PKEY}),
         snmpv3                              (new String[]{VAL_USER, VAL_AUTHPROTO, VAL_AUTHKEY, VAL_PRIVPROTO, VAL_PRIVKEY, VAL_CONTEXTNAME}),
-        bearer                              (new String[]{VAL_BEARER});
+        bearer                              (new String[]{VAL_BEARER}),
+        azure                               (new String[]{VAL_CLIENT_ID, VAL_SECRET_KEY, VAL_TENANT_ID}),
+        azure_ssh_cert                      (new String[]{VAL_CLIENT_ID, VAL_SECRET_KEY, VAL_TENANT_ID});
         private final String[] expectedFields;
 
         CredentialType(String[] expectedFields) {
