@@ -8,3 +8,11 @@ path "secret/*" {
 path "ssh/issue/*" {
     capabilities = [ "update", "create" ]
 }
+
+path "azure/*" {
+    capabilities = [ "read" ]
+}
+
+path "azure-noconfig/*" {
+    capabilities = [ "read" ]
+}

@@ -47,6 +47,8 @@ public class CredentialResolverTest {
 
     private static String certPem;
 
+    private static final String AZURE_TENANT = "11111111-aaaa-bbbb-cccc-000000000001";
+
     @BeforeClass
     public static void setupClass() throws IOException {
         // Start vault container
@@ -61,6 +63,16 @@ public class CredentialResolverTest {
         put("ssh/config/ca", "{\"generate_signing_key\":true}");
         put("ssh/roles/cert-role", "{\"key_type\":\"ca\",\"allow_user_certificates\":true," +
             "\"allowed_users\":\"ssh-user\",\"default_user\":\"ssh-user\",\"ttl\":\"5m\"}");
+
+        // The Azure secrets engine needs a real Entra ID tenant, so KV v1 mounts stand in for it,
+        // returning the same shapes as azure/config, azure/static-creds/<name> and azure/creds/<role>.
+        put("sys/mounts/azure", "{\"type\":\"kv\",\"options\":{\"version\":\"1\"}}");
+        put("azure/config", "{\"tenant_id\":\"" + AZURE_TENANT + "\",\"subscription_id\":\"sub-1\",\"client_id\":\"vault-app\"}");
+        put("azure/static-creds/snow-static", "{\"client_id\":\"static-client\",\"client_secret\":\"static-secret\"}");
+        put("azure/creds/snow-dynamic", "{\"client_id\":\"dynamic-client\",\"client_secret\":\"dynamic-secret\"}");
+        // A mount with credentials but no config, for the unreadable-config case
+        put("sys/mounts/azure-noconfig", "{\"type\":\"kv\",\"options\":{\"version\":\"1\"}}");
+        put("azure-noconfig/creds/snow-dynamic", "{\"client_id\":\"dynamic-client\",\"client_secret\":\"dynamic-secret\"}");
 
         // Create policy
         JsonObject policyJson = new JsonObject();
@@ -211,6 +223,48 @@ public class CredentialResolverTest {
         input.put(CredentialResolver.ARG_TYPE, "ssh_private_key");
         HttpResponseException e = assertThrows(HttpResponseException.class, () -> cr.resolve(input));
         assertErrorContains(e, "is not a valid value for valid_principals");
+    }
+
+    @Test
+    public void testAzureStaticRoleTenantFromConfig() throws IOException {
+        Map result = resolveAzure("azure/static-creds/snow-static");
+
+        assertEquals("static-client", result.get(CredentialResolver.VAL_CLIENT_ID));
+        assertEquals("static-secret", result.get(CredentialResolver.VAL_SECRET_KEY));
+        assertEquals(AZURE_TENANT, result.get(CredentialResolver.VAL_TENANT_ID));
+        assertEquals(3, result.size());
+    }
+
+    @Test
+    public void testAzureDynamicCredsTenantFromConfig() throws IOException {
+        Map result = resolveAzure("azure/creds/snow-dynamic");
+
+        assertEquals("dynamic-client", result.get(CredentialResolver.VAL_CLIENT_ID));
+        assertEquals("dynamic-secret", result.get(CredentialResolver.VAL_SECRET_KEY));
+        assertEquals(AZURE_TENANT, result.get(CredentialResolver.VAL_TENANT_ID));
+    }
+
+    @Test
+    public void testAzureTenantOverride() throws IOException {
+        Map result = resolveAzure("azure/static-creds/snow-static?tenant_id=22222222-dddd-eeee-ffff-000000000002");
+
+        assertEquals("static-client", result.get(CredentialResolver.VAL_CLIENT_ID));
+        assertEquals("22222222-dddd-eeee-ffff-000000000002", result.get(CredentialResolver.VAL_TENANT_ID));
+    }
+
+    @Test
+    public void testAzureUnreadableConfigFails() {
+        HttpResponseException e = assertThrows(HttpResponseException.class,
+            () -> resolveAzure("azure-noconfig/creds/snow-dynamic"));
+        assertErrorContains(e, "Failed to read Azure tenant_id from azure-noconfig/config");
+    }
+
+    private static Map resolveAzure(String id) throws IOException {
+        CredentialResolver cr = new CredentialResolver(properties(agent.getAddress(), null, null)::get);
+        HashMap<String, String> input = new HashMap<>();
+        input.put(CredentialResolver.ARG_ID, id);
+        input.put(CredentialResolver.ARG_TYPE, "azure");
+        return cr.resolve(input);
     }
 
     private static void assertErrorContains(Exception e, String s) {

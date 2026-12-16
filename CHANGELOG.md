@@ -1,3 +1,9 @@
+## Unreleased
+
+Features:
+
+* Add support for Azure service principal credentials from the Azure secrets engine, for static roles and dynamic credentials (`azure` / Azure Service Principal). `tenant_id` is read from the mount's config or from `?tenant_id=` in the Credential ID [GH-58](https://github.com/hashicorp/vault-servicenow-credential-resolver/pull/58)
+
 ## 0.3.0 (September 8, 2026)
 
 Features:
