@@ -1,3 +1,9 @@
+## Unreleased
+
+Features:
+
+* Add support for GCP service account keys from the GCP secrets engine (`gcp` / Google Cloud Credentials) [GH-59](https://github.com/hashicorp/vault-servicenow-credential-resolver/pull/59)
+
 ## 0.3.0 (September 8, 2026)
 
 Features:
