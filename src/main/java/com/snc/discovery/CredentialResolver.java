@@ -6,6 +6,7 @@
 package com.snc.discovery;
 
 import com.google.gson.Gson;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import org.apache.http.client.HttpResponseException;
 import com.service_now.mid.services.Config;
@@ -266,14 +267,16 @@ public class CredentialResolver {
     }
 
     // Matches the creds and static-creds paths of an Azure secrets engine mount, capturing the mount path.
+    // A KV path can match too (e.g. secret/data/creds/my-app), so the mount type is checked before use.
     private static final Pattern AZURE_ENGINE_PATH = Pattern.compile("^(.+)/(?:static-creds|creds)/[^/]+/?$");
 
     // azure/creds and azure/static-creds return client_id and client_secret but not tenant_id.
     // The tenant is read from the mount's config endpoint, unless the Credential ID supplies it
     // with ?tenant_id=. Paths outside an Azure engine mount (e.g. KV) have no config to read.
     private String readAzureTenantFromConfig(String id, String vaultAddress, String vaultCA, boolean tlsSkipVerify) throws IOException {
-        Matcher matcher = AZURE_ENGINE_PATH.matcher(stripQuery(id));
-        if (!matcher.matches()) {
+        String path = stripQuery(id);
+        Matcher matcher = AZURE_ENGINE_PATH.matcher(path);
+        if (!matcher.matches() || !isAzureMount(path, vaultAddress, vaultCA, tlsSkipVerify)) {
             return null;
         }
 
@@ -287,7 +290,32 @@ public class CredentialResolver {
         }
         System.err.println("Successfully queried Vault for Azure config: " + configPath);
 
-        return valueAndSourceFromData(extractData(body), "tenant_id").value;
+        // Rejected here, so no dynamic credential is issued that would then fail validation.
+        String tenant = valueAndSourceFromData(extractData(body), "tenant_id").value;
+        if (tenant == null || tenant.trim().isEmpty()) {
+            throw new RuntimeException(String.format(
+                "Expected 'tenant_id' field for credential type azure or azure_ssh_cert in config %s. " +
+                "Set tenant_id on the Azure secrets engine config or add ?tenant_id=<tenant> to the Credential ID", configPath));
+        }
+        return tenant;
+    }
+
+    // Asks Vault which secrets engine serves the path. Vault answers this for any token
+    // with a capability on the path, so no extra policy is needed.
+    private boolean isAzureMount(String path, String vaultAddress, String vaultCA, boolean tlsSkipVerify) throws IOException {
+        String lookupPath = "sys/internal/ui/mounts/" + path;
+        String body;
+        try {
+            body = send(new HttpGet(vaultAddress + "/v1/" + lookupPath), vaultCA, tlsSkipVerify);
+        } catch (HttpResponseException e) {
+            throw new HttpResponseException(e.getStatusCode(),
+                String.format("Failed to look up the secrets engine for %s: %s", path, e.getMessage()));
+        }
+
+        JsonObject response = gson.fromJson(body, JsonObject.class);
+        JsonElement data = response == null ? null : response.get("data");
+        JsonElement type = data != null && data.isJsonObject() ? data.getAsJsonObject().get("type") : null;
+        return type != null && !type.isJsonNull() && "azure".equals(type.getAsString());
     }
 
     // Azure's MID credential keys are used as is (the MID does not translate them).

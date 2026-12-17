@@ -64,15 +64,21 @@ public class CredentialResolverTest {
         put("ssh/roles/cert-role", "{\"key_type\":\"ca\",\"allow_user_certificates\":true," +
             "\"allowed_users\":\"ssh-user\",\"default_user\":\"ssh-user\",\"ttl\":\"5m\"}");
 
-        // The Azure secrets engine needs a real Entra ID tenant, so KV v1 mounts stand in for it,
-        // returning the same shapes as azure/config, azure/static-creds/<name> and azure/creds/<role>.
-        put("sys/mounts/azure", "{\"type\":\"kv\",\"options\":{\"version\":\"1\"}}");
-        put("azure/config", "{\"tenant_id\":\"" + AZURE_TENANT + "\",\"subscription_id\":\"sub-1\",\"client_id\":\"vault-app\"}");
-        put("azure/static-creds/snow-static", "{\"client_id\":\"static-client\",\"client_secret\":\"static-secret\"}");
-        put("azure/creds/snow-dynamic", "{\"client_id\":\"dynamic-client\",\"client_secret\":\"dynamic-secret\"}");
-        // A mount with credentials but no config, for the unreadable-config case
-        put("sys/mounts/azure-noconfig", "{\"type\":\"kv\",\"options\":{\"version\":\"1\"}}");
-        put("azure-noconfig/creds/snow-dynamic", "{\"client_id\":\"dynamic-client\",\"client_secret\":\"dynamic-secret\"}");
+        // Real Azure secrets engine mounts. Reading azure/config needs no Entra ID access,
+        // but issuing credentials does, so the happy path is covered by the unit tests.
+        put("sys/mounts/azure", "{\"type\":\"azure\"}");
+        put("azure/config", "{\"tenant_id\":\"" + AZURE_TENANT + "\",\"subscription_id\":\"sub-1\"," +
+            "\"client_id\":\"vault-app\",\"client_secret\":\"vault-secret\"}");
+        // An Azure mount with no tenant_id configured
+        put("sys/mounts/azure-notenant", "{\"type\":\"azure\"}");
+        // An Azure mount whose config the policy does not allow reading
+        put("sys/mounts/azure-noaccess", "{\"type\":\"azure\"}");
+        // A KV key whose path ends in creds/<name>, like an Azure engine path
+        put("secret/data/creds/azure-app", "{\"data\":{\"client_id\":\"kv-client\",\"client_secret\":\"kv-secret\"," +
+            "\"tenant_id\":\"" + AZURE_TENANT + "\"}}");
+        // A KV v1 stand-in for azure/static-creds, for the ?tenant_id= override (no config or mount lookup)
+        put("sys/mounts/azure-standin", "{\"type\":\"kv\",\"options\":{\"version\":\"1\"}}");
+        put("azure-standin/static-creds/snow-static", "{\"client_id\":\"static-client\",\"client_secret\":\"static-secret\"}");
 
         // Create policy
         JsonObject policyJson = new JsonObject();
@@ -226,37 +232,44 @@ public class CredentialResolverTest {
     }
 
     @Test
-    public void testAzureStaticRoleTenantFromConfig() throws IOException {
-        Map result = resolveAzure("azure/static-creds/snow-static");
+    public void testAzureTenantFromConfigThenEngineRequest() {
+        // The config read succeeds, so the request reaches the engine, which rejects the unknown role.
+        HttpResponseException e = assertThrows(HttpResponseException.class,
+            () -> resolveAzure("azure/creds/missing-role"));
+        assertErrorContains(e, "role 'missing-role' does not exist");
+    }
 
-        assertEquals("static-client", result.get(CredentialResolver.VAL_CLIENT_ID));
-        assertEquals("static-secret", result.get(CredentialResolver.VAL_SECRET_KEY));
+    @Test
+    public void testAzureKvPathWithCredsSegment() throws IOException {
+        Map result = resolveAzure("secret/data/creds/azure-app");
+
+        assertEquals("kv-client", result.get(CredentialResolver.VAL_CLIENT_ID));
+        assertEquals("kv-secret", result.get(CredentialResolver.VAL_SECRET_KEY));
         assertEquals(AZURE_TENANT, result.get(CredentialResolver.VAL_TENANT_ID));
         assertEquals(3, result.size());
     }
 
     @Test
-    public void testAzureDynamicCredsTenantFromConfig() throws IOException {
-        Map result = resolveAzure("azure/creds/snow-dynamic");
+    public void testAzureTenantOverride() throws IOException {
+        Map result = resolveAzure("azure-standin/static-creds/snow-static?tenant_id=22222222-dddd-eeee-ffff-000000000002");
 
-        assertEquals("dynamic-client", result.get(CredentialResolver.VAL_CLIENT_ID));
-        assertEquals("dynamic-secret", result.get(CredentialResolver.VAL_SECRET_KEY));
-        assertEquals(AZURE_TENANT, result.get(CredentialResolver.VAL_TENANT_ID));
+        assertEquals("static-client", result.get(CredentialResolver.VAL_CLIENT_ID));
+        assertEquals("static-secret", result.get(CredentialResolver.VAL_SECRET_KEY));
+        assertEquals("22222222-dddd-eeee-ffff-000000000002", result.get(CredentialResolver.VAL_TENANT_ID));
     }
 
     @Test
-    public void testAzureTenantOverride() throws IOException {
-        Map result = resolveAzure("azure/static-creds/snow-static?tenant_id=22222222-dddd-eeee-ffff-000000000002");
-
-        assertEquals("static-client", result.get(CredentialResolver.VAL_CLIENT_ID));
-        assertEquals("22222222-dddd-eeee-ffff-000000000002", result.get(CredentialResolver.VAL_TENANT_ID));
+    public void testAzureConfigWithoutTenantFails() {
+        RuntimeException e = assertThrows(RuntimeException.class,
+            () -> resolveAzure("azure-notenant/creds/snow-dynamic"));
+        assertErrorContains(e, "Expected 'tenant_id' field for credential type azure or azure_ssh_cert in config azure-notenant/config");
     }
 
     @Test
     public void testAzureUnreadableConfigFails() {
         HttpResponseException e = assertThrows(HttpResponseException.class,
-            () -> resolveAzure("azure-noconfig/creds/snow-dynamic"));
-        assertErrorContains(e, "Failed to read Azure tenant_id from azure-noconfig/config");
+            () -> resolveAzure("azure-noaccess/creds/snow-dynamic"));
+        assertErrorContains(e, "Failed to read Azure tenant_id from azure-noaccess/config");
     }
 
     private static Map resolveAzure(String id) throws IOException {
@@ -268,7 +281,8 @@ public class CredentialResolverTest {
     }
 
     private static void assertErrorContains(Exception e, String s) {
-        assertTrue(String.format("Expected '%s' message but got: %s", s, e.getMessage()), Pattern.matches(".*" + s.toLowerCase()  + ".*", e.getMessage().toLowerCase()));
+        assertTrue(String.format("Expected '%s' message but got: %s", s, e.getMessage()),
+            Pattern.compile(".*" + s.toLowerCase() + ".*", Pattern.DOTALL).matcher(e.getMessage().toLowerCase()).matches());
     }
 
     private static JsonObject get(String path) throws IOException {

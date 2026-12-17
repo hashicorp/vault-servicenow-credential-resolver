@@ -270,8 +270,18 @@ public class CredentialResolverTest {
                 .withBody(json)));
     }
 
+    // Stubs Vault's answer to which secrets engine serves the path.
+    private void stubMountType(String path, String mountPath, String type) {
+        stubFor(get(urlEqualTo("/v1/sys/internal/ui/mounts/" + path))
+            .willReturn(ok()
+                .withHeader("Content-Type", "application/json")
+                .withHeader("Connection", "close")
+                .withBody("{'data':{'path':'" + mountPath + "/','type':'" + type + "'}}")));
+    }
+
     @Test
     public void testResolveAzureTenantFromConfig() throws IOException {
+        stubMountType("azure/creds/my-role", "azure", "azure");
         stubAzureConfig("azure/config", "{'data':{'tenant_id':'config-tenant','subscription_id':'sub'}}");
         Map result = resolveTyped("azure/creds/my-role", "azure", "azure/creds/my-role",
             "{'data':{'client_id':'my-client-id','client_secret':'my-client-secret'}}");
@@ -280,11 +290,13 @@ public class CredentialResolverTest {
         Assert.assertEquals("my-client-id", result.get(CredentialResolver.VAL_CLIENT_ID));
         Assert.assertEquals("my-client-secret", result.get(CredentialResolver.VAL_SECRET_KEY));
         Assert.assertEquals(3, result.size());
+        verify(1, getRequestedFor(urlEqualTo("/v1/sys/internal/ui/mounts/azure/creds/my-role")));
         verify(1, getRequestedFor(urlEqualTo("/v1/azure/config")));
     }
 
     @Test
     public void testResolveAzureStaticRoleTenantFromConfig() throws IOException {
+        stubMountType("azure/static-creds/my-role", "azure", "azure");
         stubAzureConfig("azure/config", "{'data':{'tenant_id':'config-tenant'}}");
         Map result = resolveTyped("azure/static-creds/my-role", "azure", "azure/static-creds/my-role",
             "{'data':{'client_id':'my-client-id','client_secret':'my-client-secret'}}");
@@ -294,6 +306,7 @@ public class CredentialResolverTest {
 
     @Test
     public void testResolveAzureNestedMountReadsConfigFromSameMount() throws IOException {
+        stubMountType("team/azure/creds/my-role", "team/azure", "azure");
         stubAzureConfig("team/azure/config", "{'data':{'tenant_id':'nested-tenant'}}");
         Map result = resolveTyped("team/azure/creds/my-role", "azure", "team/azure/creds/my-role",
             "{'data':{'client_id':'my-client-id','client_secret':'my-client-secret'}}");
@@ -309,6 +322,7 @@ public class CredentialResolverTest {
             "{'data':{'client_id':'my-client-id','client_secret':'my-client-secret'}}");
 
         Assert.assertEquals("override-tenant", result.get(CredentialResolver.VAL_TENANT_ID));
+        verify(0, getRequestedFor(urlMatching("/v1/sys/internal/ui/mounts/.*")));
         verify(0, getRequestedFor(urlEqualTo("/v1/azure/config")));
     }
 
@@ -321,7 +335,37 @@ public class CredentialResolverTest {
     }
 
     @Test
+    public void testResolveAzureKvPathWithCredsSegmentDoesNotReadConfig() throws IOException {
+        // A KV key named like an Azure engine path must not trigger a read of secret/data/config.
+        stubMountType("secret/data/creds/my-app", "secret", "kv");
+        Map result = resolveTyped("secret/data/creds/my-app", "azure", "secret/data/creds/my-app",
+            "{'data':{'data':{'client_id':'my-client-id','secret_key':'my-secret','tenant_id':'kv-tenant'}}}");
+
+        Assert.assertEquals("my-client-id", result.get(CredentialResolver.VAL_CLIENT_ID));
+        Assert.assertEquals("my-secret", result.get(CredentialResolver.VAL_SECRET_KEY));
+        Assert.assertEquals("kv-tenant", result.get(CredentialResolver.VAL_TENANT_ID));
+        verify(0, getRequestedFor(urlEqualTo("/v1/secret/data/config")));
+    }
+
+    @Test
+    public void testResolveAzureMountLookupFailureDoesNotReadCreds() {
+        stubFor(get(urlEqualTo("/v1/sys/internal/ui/mounts/azure/creds/my-role"))
+            .willReturn(aResponse().withStatus(403)
+                .withHeader("Content-Type", "application/json")
+                .withHeader("Connection", "close")
+                .withBody("{\"errors\":[\"permission denied\"]}")));
+
+        Exception exception = Assert.assertThrows(IOException.class, () -> resolveTyped(
+            "azure/creds/my-role", "azure", "azure/creds/my-role",
+            "{'data':{'client_id':'my-client-id','client_secret':'my-client-secret'}}"));
+        Assert.assertTrue(exception.getMessage().contains("Failed to look up the secrets engine for azure/creds/my-role"));
+        verify(0, getRequestedFor(urlEqualTo("/v1/azure/config")));
+        verify(0, getRequestedFor(urlEqualTo("/v1/azure/creds/my-role")));
+    }
+
+    @Test
     public void testResolveAzureConfigReadFailureDoesNotReadCreds() {
+        stubMountType("azure/creds/my-role", "azure", "azure");
         stubFor(get(urlEqualTo("/v1/azure/config"))
             .willReturn(aResponse().withStatus(403)
                 .withHeader("Content-Type", "application/json")
@@ -338,11 +382,26 @@ public class CredentialResolverTest {
 
     @Test
     public void testResolveAzureConfigWithoutTenantId() {
+        stubMountType("azure/creds/my-role", "azure", "azure");
         stubAzureConfig("azure/config", "{'data':{'subscription_id':'sub'}}");
         Exception exception = Assert.assertThrows(RuntimeException.class, () -> resolveTyped(
             "azure/creds/my-role", "azure", "azure/creds/my-role",
             "{'data':{'client_id':'my-client-id','client_secret':'my-client-secret'}}"));
         Assert.assertTrue(exception.getMessage().contains("Expected 'tenant_id' field for credential type azure"));
+        Assert.assertTrue(exception.getMessage().contains("in config azure/config"));
+        verify(0, getRequestedFor(urlEqualTo("/v1/azure/creds/my-role")));
+    }
+
+    @Test
+    public void testResolveAzureConfigWithEmptyTenantId() {
+        // An Azure mount with no tenant configured returns tenant_id as an empty string.
+        stubMountType("azure/creds/my-role", "azure", "azure");
+        stubAzureConfig("azure/config", "{'data':{'subscription_id':'sub','tenant_id':''}}");
+        Exception exception = Assert.assertThrows(RuntimeException.class, () -> resolveTyped(
+            "azure/creds/my-role", "azure", "azure/creds/my-role",
+            "{'data':{'client_id':'my-client-id','client_secret':'my-client-secret'}}"));
+        Assert.assertTrue(exception.getMessage().contains("in config azure/config"));
+        verify(0, getRequestedFor(urlEqualTo("/v1/azure/creds/my-role")));
     }
 
     @Test
