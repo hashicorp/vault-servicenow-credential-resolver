@@ -67,6 +67,8 @@ public class CredentialResolver {
     public static final String VAL_PRIVKEY = "privkey"; // the string privacy key for the credential
     public static final String VAL_CONTEXTNAME = "contextname"; // the string context name for the credential
     public static final String VAL_BEARER = "bearer_token"; // the string bearer token for the credential
+    public static final String VAL_SECRET_KEY = "secret_key"; // the string GCP service account private key for the credential
+    public static final String VAL_EMAIL = "email"; // the string GCP service account email for the credential
     public static final String PROP_ADDRESS = "mid.external_credentials.vault.address"; // The address of Vault Agent, as resolvable from the MID server
     public static final String PROP_CA = "mid.external_credentials.vault.ca"; // The custom CA to trust in PEM format
     public static final String PROP_TLS_SKIP_VERIFY = "mid.external_credentials.vault.tls_skip_verify"; // Whether to skip TLS verification
@@ -90,10 +92,13 @@ public class CredentialResolver {
 
         String id = (String) args.get(ARG_ID);
 
+        CredentialType type = lookupByName((String) args.get(ARG_TYPE));
+        System.err.println("Resolving credential type: " + args.get(ARG_TYPE));
+
         String body = send(buildRequestBase(id, vaultAddress), vaultCA, tlsSkipVerify);
         System.err.println("Successfully queried Vault for credential id: "+id);
 
-        Map<String, String> result = extractKeys(body);
+        Map<String, String> result = isGcp(type) ? extractGcpKeys(body) : extractKeys(body);
         // Hack to allow configuration of the principal for ssh-certificates within ServiceNow
         if (id.contains(SSH_CERT_ISSUE_PATH)) {
             String user = extractUser(id);
@@ -102,7 +107,6 @@ public class CredentialResolver {
             }
         }
 
-        CredentialType type = lookupByName((String) args.get(ARG_TYPE));
         validateResult(result, type);
         return result;
     }
@@ -217,8 +221,12 @@ public class CredentialResolver {
         return body;
     }
 
-    private Map<String, String> extractKeys(String vaultResponse) {
-        Gson gson = new Gson();
+    // The instance's "Google Cloud Credentials" type is google_cloud; the MID's own GCP handling checks for gcp.
+    private static boolean isGcp(CredentialType type) {
+        return type == CredentialType.gcp || type == CredentialType.google_cloud;
+    }
+
+    private JsonObject extractData(String vaultResponse) {
         VaultSecret secret = gson.fromJson(vaultResponse, VaultSecret.class);
         JsonObject data = secret.getData();
 
@@ -234,6 +242,71 @@ public class CredentialResolver {
                 // If it's not a JsonObject, then it's not kv-v2 and we use the top-level "Data" field.
             }
         }
+
+        return data;
+    }
+
+    // GCP's MID credential keys (email, secret_key) are used as is. The GCP secrets engine's
+    // gcp/.../key endpoints return the Google service account key file base64-encoded in
+    // private_key_data; the email and private key are read from that file. A KV secret may
+    // instead hold the fields directly.
+    private Map<String, String> extractGcpKeys(String vaultResponse) {
+        JsonObject data = extractData(vaultResponse);
+
+        String emailSource;
+        String secretKeySource;
+        ValueAndSource email;
+        ValueAndSource secretKey;
+        if (data.has("private_key_data")) {
+            JsonObject keyFile = decodeGcpKeyFile(data.get("private_key_data").getAsString());
+            email = valueAndSourceFromData(keyFile, "client_email");
+            secretKey = valueAndSourceFromData(keyFile, "private_key");
+            emailSource = email.source == null ? null : "private_key_data." + email.source;
+            secretKeySource = secretKey.source == null ? null : "private_key_data." + secretKey.source;
+        } else {
+            email = valueAndSourceFromData(data, "client_email", "email");
+            secretKey = valueAndSourceFromData(data, "private_key", "secret_key");
+            emailSource = email.source;
+            secretKeySource = secretKey.source;
+        }
+
+        System.err.printf("Setting values from fields %s=%s, %s=%s%n",
+                VAL_EMAIL, emailSource,
+                VAL_SECRET_KEY, secretKeySource);
+
+        HashMap<String, String> result = new HashMap<>();
+        if (email.value != null) {
+            result.put(VAL_EMAIL, email.value);
+        }
+        if (secretKey.value != null) {
+            result.put(VAL_SECRET_KEY, pemToBase64Body(secretKey.value));
+        }
+        return result;
+    }
+
+    // The MID's GCP client (GoogleApiCommand) base64-decodes secret_key straight into a
+    // PKCS8EncodedKeySpec, so it needs the key body only: no PEM header/footer, no line breaks.
+    // Literal "\n" and "\r" sequences are also removed, in case a key was stored as escaped JSON text.
+    static String pemToBase64Body(String key) {
+        return key.replaceAll("-----(BEGIN|END) [A-Z ]*-----", "")
+            .replace("\\n", "")
+            .replace("\\r", "")
+            .replaceAll("\\s", "");
+    }
+
+    // Decodes a base64 Google service account key file (key_type TYPE_GOOGLE_CREDENTIALS_FILE).
+    private static JsonObject decodeGcpKeyFile(String privateKeyData) {
+        try {
+            String json = new String(Base64.getDecoder().decode(privateKeyData.trim()), StandardCharsets.UTF_8);
+            return gson.fromJson(json, JsonObject.class);
+        } catch (IllegalArgumentException | com.google.gson.JsonParseException | IllegalStateException e) {
+            throw new RuntimeException("private_key_data is not a base64-encoded Google credentials JSON file; "
+                + "use the default key_type TYPE_GOOGLE_CREDENTIALS_FILE");
+        }
+    }
+
+    private Map<String, String> extractKeys(String vaultResponse) {
+        JsonObject data = extractData(vaultResponse);
 
         // access_key for AWS secret engine
         ValueAndSource username = valueAndSourceFromData(data, "access_key", "username");
@@ -342,7 +415,9 @@ public class CredentialResolver {
         infoblox                            (new String[]{VAL_USER, VAL_PKEY}),
         api_key                             (new String[]{VAL_USER, VAL_PKEY}),
         snmpv3                              (new String[]{VAL_USER, VAL_AUTHPROTO, VAL_AUTHKEY, VAL_PRIVPROTO, VAL_PRIVKEY, VAL_CONTEXTNAME}),
-        bearer                              (new String[]{VAL_BEARER});
+        bearer                              (new String[]{VAL_BEARER}),
+        gcp                                 (new String[]{VAL_EMAIL, VAL_SECRET_KEY}),
+        google_cloud                        (new String[]{VAL_EMAIL, VAL_SECRET_KEY});
         private final String[] expectedFields;
 
         CredentialType(String[] expectedFields) {

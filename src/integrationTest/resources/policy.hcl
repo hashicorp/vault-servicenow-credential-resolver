@@ -8,3 +8,7 @@ path "secret/*" {
 path "ssh/issue/*" {
     capabilities = [ "update", "create" ]
 }
+
+path "gcp/*" {
+    capabilities = [ "read" ]
+}

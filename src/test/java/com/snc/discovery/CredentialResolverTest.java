@@ -235,6 +235,8 @@ public class CredentialResolverTest {
         input.put(CredentialResolver.VAL_PRIVPROTO, "");
         input.put(CredentialResolver.VAL_PRIVKEY, "");
         input.put(CredentialResolver.VAL_BEARER, "");
+        input.put(CredentialResolver.VAL_SECRET_KEY, "");
+        input.put(CredentialResolver.VAL_EMAIL, "");
         for (CredentialResolver.CredentialType type : CredentialResolver.CredentialType.values()) {
             // No validation errors expected
             cr.validateResult(input, type);
@@ -270,5 +272,175 @@ public class CredentialResolverTest {
             // No validation errors expected
             cr.validateResult(input, type);
         }
+    }
+
+    private Map resolveTyped(String id, String type, String vaultPath, String json) throws IOException {
+        stubFor(get(urlEqualTo("/v1/" + vaultPath))
+            .withHeader("accept", containing("application/json"))
+            .willReturn(ok()
+                .withHeader("Content-Type", "application/json")
+                .withHeader("Connection", "close")
+                .withBody(json)));
+
+        CredentialResolver cr = new CredentialResolver(CredentialResolverTest::testProperty);
+        HashMap<String, String> input = new HashMap<>();
+        input.put(CredentialResolver.ARG_ID, id);
+        input.put(CredentialResolver.ARG_TYPE, type);
+        return cr.resolve(input);
+    }
+
+    private static final String GCP_EMAIL = "snow@my-project.iam.gserviceaccount.com";
+    // A real RSA key, so the tests can load the output the way the MID's GoogleApiCommand does.
+    private static final String GCP_KEY_BODY = generatePkcs8KeyBase64();
+    private static final String GCP_PRIVATE_KEY = toPem(GCP_KEY_BODY);
+
+    private static String generatePkcs8KeyBase64() {
+        try {
+            java.security.KeyPairGenerator gen = java.security.KeyPairGenerator.getInstance("RSA");
+            gen.initialize(2048);
+            return java.util.Base64.getEncoder().encodeToString(gen.generateKeyPair().getPrivate().getEncoded());
+        } catch (java.security.NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    // Same layout as Google's key file private_key: 64-character lines, trailing newline.
+    private static String toPem(String body) {
+        StringBuilder pem = new StringBuilder("-----BEGIN PRIVATE KEY-----\n");
+        for (int i = 0; i < body.length(); i += 64) {
+            pem.append(body, i, Math.min(i + 64, body.length())).append('\n');
+        }
+        return pem.append("-----END PRIVATE KEY-----\n").toString();
+    }
+
+    // What GoogleApiCommand.getSigningKey does with secret_key.
+    private static void assertMidCanLoadKey(Object secretKey) throws Exception {
+        java.security.spec.PKCS8EncodedKeySpec spec =
+            new java.security.spec.PKCS8EncodedKeySpec(java.util.Base64.getDecoder().decode((String) secretKey));
+        Assert.assertNotNull(java.security.KeyFactory.getInstance("RSA").generatePrivate(spec));
+    }
+
+    // Mimics the Google service account key file the GCP secrets engine returns base64-encoded.
+    private static String gcpKeyFileBase64() {
+        com.google.gson.JsonObject keyFile = new com.google.gson.JsonObject();
+        keyFile.addProperty("type", "service_account");
+        keyFile.addProperty("project_id", "my-project");
+        keyFile.addProperty("private_key_id", "abc123");
+        keyFile.addProperty("private_key", GCP_PRIVATE_KEY);
+        keyFile.addProperty("client_email", GCP_EMAIL);
+        return java.util.Base64.getEncoder().encodeToString(
+            keyFile.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    }
+
+    private static String gcpKeyResponse() {
+        return "{'lease_id':'gcp/roleset/my-roleset/key/abc','renewable':true,'lease_duration':3600,"
+            + "'data':{'private_key_data':'" + gcpKeyFileBase64() + "',"
+            + "'key_algorithm':'KEY_ALG_RSA_2048','key_type':'TYPE_GOOGLE_CREDENTIALS_FILE'}}";
+    }
+
+    @Test
+    public void testResolveGcpRolesetKey() throws Exception {
+        Map result = resolveTyped("gcp/roleset/my-roleset/key", "gcp", "gcp/roleset/my-roleset/key", gcpKeyResponse());
+
+        Assert.assertEquals(GCP_EMAIL, result.get(CredentialResolver.VAL_EMAIL));
+        Assert.assertEquals(GCP_KEY_BODY, result.get(CredentialResolver.VAL_SECRET_KEY));
+        assertMidCanLoadKey(result.get(CredentialResolver.VAL_SECRET_KEY));
+        Assert.assertEquals(2, result.size());
+    }
+
+    @Test
+    public void testResolveGcpStaticAccountKey() throws Exception {
+        Map result = resolveTyped("gcp/static-account/my-account/key", "gcp", "gcp/static-account/my-account/key",
+            gcpKeyResponse());
+
+        Assert.assertEquals(GCP_EMAIL, result.get(CredentialResolver.VAL_EMAIL));
+        Assert.assertEquals(GCP_KEY_BODY, result.get(CredentialResolver.VAL_SECRET_KEY));
+        assertMidCanLoadKey(result.get(CredentialResolver.VAL_SECRET_KEY));
+    }
+
+    @Test
+    public void testResolveGcpGoogleCloudType() throws IOException {
+        // The instance's "Google Cloud Credentials" type is google_cloud
+        Map result = resolveTyped("gcp/static-account/my-account/key", "google_cloud", "gcp/static-account/my-account/key",
+            gcpKeyResponse());
+
+        Assert.assertEquals(GCP_EMAIL, result.get(CredentialResolver.VAL_EMAIL));
+        Assert.assertEquals(GCP_KEY_BODY, result.get(CredentialResolver.VAL_SECRET_KEY));
+        Assert.assertEquals(2, result.size());
+    }
+
+    @Test
+    public void testResolveGcpDoesNotOutputGenericKeys() throws IOException {
+        Map result = resolveTyped("gcp/roleset/my-roleset/key", "gcp", "gcp/roleset/my-roleset/key", gcpKeyResponse());
+
+        Assert.assertNull(result.get(CredentialResolver.VAL_USER));
+        Assert.assertNull(result.get(CredentialResolver.VAL_PSWD));
+        Assert.assertNull(result.get(CredentialResolver.VAL_PKEY));
+    }
+
+    @Test
+    public void testResolveGcpFromKvV2KeyFileFields() throws IOException {
+        Map result = resolveTyped("secret/data/gcp", "gcp", "secret/data/gcp",
+            "{'data':{'data':{'client_email':'" + GCP_EMAIL + "','private_key':'the-key'}}}");
+
+        Assert.assertEquals(GCP_EMAIL, result.get(CredentialResolver.VAL_EMAIL));
+        Assert.assertEquals("the-key", result.get(CredentialResolver.VAL_SECRET_KEY));
+        Assert.assertEquals(2, result.size());
+    }
+
+    @Test
+    public void testResolveGcpFromKvMidFieldNames() throws IOException {
+        Map result = resolveTyped("kv/gcp", "gcp", "kv/gcp",
+            "{'data':{'email':'" + GCP_EMAIL + "','secret_key':'the-key'}}");
+
+        Assert.assertEquals(GCP_EMAIL, result.get(CredentialResolver.VAL_EMAIL));
+        Assert.assertEquals("the-key", result.get(CredentialResolver.VAL_SECRET_KEY));
+    }
+
+    @Test
+    public void testResolveGcpKvPemWithEscapedNewlines() throws Exception {
+        // A key pasted from the JSON key file as text keeps its "\n" escapes literally.
+        String escaped = GCP_PRIVATE_KEY.replace("\n", "\\\\n");
+        Map result = resolveTyped("kv/gcp", "gcp", "kv/gcp",
+            "{'data':{'email':'" + GCP_EMAIL + "','private_key':'" + escaped + "'}}");
+
+        Assert.assertEquals(GCP_KEY_BODY, result.get(CredentialResolver.VAL_SECRET_KEY));
+        assertMidCanLoadKey(result.get(CredentialResolver.VAL_SECRET_KEY));
+    }
+
+    @Test
+    public void testResolveGcpKvPemWithEscapedCrlf() throws Exception {
+        // A key saved with Windows line endings as text keeps its "\r\n" escapes literally.
+        String escaped = GCP_PRIVATE_KEY.replace("\n", "\\\\r\\\\n");
+        Map result = resolveTyped("kv/gcp", "gcp", "kv/gcp",
+            "{'data':{'email':'" + GCP_EMAIL + "','private_key':'" + escaped + "'}}");
+
+        Assert.assertEquals(GCP_KEY_BODY, result.get(CredentialResolver.VAL_SECRET_KEY));
+        assertMidCanLoadKey(result.get(CredentialResolver.VAL_SECRET_KEY));
+    }
+
+    @Test
+    public void testPemToBase64Body() {
+        Assert.assertEquals(GCP_KEY_BODY, CredentialResolver.pemToBase64Body(GCP_PRIVATE_KEY));
+        Assert.assertEquals(GCP_KEY_BODY, CredentialResolver.pemToBase64Body(GCP_PRIVATE_KEY.replace("\n", "\r\n")));
+        Assert.assertEquals(GCP_KEY_BODY, CredentialResolver.pemToBase64Body(GCP_PRIVATE_KEY.replace("\n", "\\r\\n")));
+        Assert.assertEquals(GCP_KEY_BODY, CredentialResolver.pemToBase64Body(GCP_KEY_BODY));
+    }
+
+    @Test
+    public void testResolveGcpNonJsonKeyData() {
+        // e.g. key_type TYPE_PKCS12_FILE: base64, but not a JSON key file
+        String p12 = java.util.Base64.getEncoder().encodeToString(new byte[]{0x30, (byte) 0x82, 0x01, 0x02});
+        Exception exception = Assert.assertThrows(RuntimeException.class, () -> resolveTyped(
+            "gcp/roleset/my-roleset/key", "gcp", "gcp/roleset/my-roleset/key",
+            "{'data':{'private_key_data':'" + p12 + "','key_type':'TYPE_PKCS12_FILE'}}"));
+        Assert.assertTrue(exception.getMessage().contains("TYPE_GOOGLE_CREDENTIALS_FILE"));
+    }
+
+    @Test
+    public void testResolveGcpMissingEmail() {
+        Exception exception = Assert.assertThrows(RuntimeException.class, () -> resolveTyped(
+            "kv/gcp", "gcp", "kv/gcp", "{'data':{'private_key':'the-key'}}"));
+        Assert.assertTrue(exception.getMessage().contains("Expected 'email' field for credential type gcp"));
     }
 }
