@@ -286,10 +286,11 @@ public class CredentialResolver {
 
     // The MID's GCP client (GoogleApiCommand) base64-decodes secret_key straight into a
     // PKCS8EncodedKeySpec, so it needs the key body only: no PEM header/footer, no line breaks.
-    // Literal "\n" sequences are also removed, in case a key was stored as escaped JSON text.
+    // Literal "\n" and "\r" sequences are also removed, in case a key was stored as escaped JSON text.
     static String pemToBase64Body(String key) {
         return key.replaceAll("-----(BEGIN|END) [A-Z ]*-----", "")
             .replace("\\n", "")
+            .replace("\\r", "")
             .replaceAll("\\s", "");
     }
 

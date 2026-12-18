@@ -409,9 +409,21 @@ public class CredentialResolverTest {
     }
 
     @Test
+    public void testResolveGcpKvPemWithEscapedCrlf() throws Exception {
+        // A key saved with Windows line endings as text keeps its "\r\n" escapes literally.
+        String escaped = GCP_PRIVATE_KEY.replace("\n", "\\\\r\\\\n");
+        Map result = resolveTyped("kv/gcp", "gcp", "kv/gcp",
+            "{'data':{'email':'" + GCP_EMAIL + "','private_key':'" + escaped + "'}}");
+
+        Assert.assertEquals(GCP_KEY_BODY, result.get(CredentialResolver.VAL_SECRET_KEY));
+        assertMidCanLoadKey(result.get(CredentialResolver.VAL_SECRET_KEY));
+    }
+
+    @Test
     public void testPemToBase64Body() {
         Assert.assertEquals(GCP_KEY_BODY, CredentialResolver.pemToBase64Body(GCP_PRIVATE_KEY));
         Assert.assertEquals(GCP_KEY_BODY, CredentialResolver.pemToBase64Body(GCP_PRIVATE_KEY.replace("\n", "\r\n")));
+        Assert.assertEquals(GCP_KEY_BODY, CredentialResolver.pemToBase64Body(GCP_PRIVATE_KEY.replace("\n", "\\r\\n")));
         Assert.assertEquals(GCP_KEY_BODY, CredentialResolver.pemToBase64Body(GCP_KEY_BODY));
     }
 
