@@ -327,6 +327,26 @@ public class CredentialResolverTest {
     }
 
     @Test
+    public void testResolveAzureBlankOverrideIsRejected() {
+        for (String id : new String[]{"azure/creds/my-role?tenant_id=", "azure/creds/my-role?tenant_id=%20%20"}) {
+            Exception exception = Assert.assertThrows(RuntimeException.class, () -> resolveTyped(
+                id, "azure", "azure/creds/my-role",
+                "{'data':{'client_id':'my-client-id','client_secret':'my-client-secret'}}"));
+            Assert.assertTrue(exception.getMessage().contains("Expected a non-empty 'tenant_id' query parameter"));
+        }
+        // Rejected before any Vault request, so no dynamic credential is issued.
+        verify(0, getRequestedFor(anyUrl()));
+    }
+
+    @Test
+    public void testResolveAzureBlankTenantInSecretIsRejected() {
+        Exception exception = Assert.assertThrows(RuntimeException.class, () -> resolveTyped(
+            "secret/data/azure", "azure", "secret/data/azure",
+            "{'data':{'data':{'client_id':'my-client-id','secret_key':'my-secret','tenant_id':' '}}}"));
+        Assert.assertTrue(exception.getMessage().contains("Expected 'tenant_id' field for credential type azure"));
+    }
+
+    @Test
     public void testResolveAzureNonEnginePathDoesNotReadConfig() throws IOException {
         resolveTyped("secret/data/azure", "azure", "secret/data/azure",
             "{'data':{'data':{'client_id':'my-client-id','secret_key':'my-secret','tenant_id':'kv-tenant'}}}");

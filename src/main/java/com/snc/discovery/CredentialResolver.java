@@ -103,8 +103,13 @@ public class CredentialResolver {
         String tenant = null;
         String tenantSource = null;
         if (isAzure(type)) {
-            tenant = extractQueryParam(id, "tenant_id");
+            tenant = extractQueryParam(id, VAL_TENANT_ID);
             tenantSource = "credential id";
+            if (tenant != null && tenant.trim().isEmpty()) {
+                throw new RuntimeException(
+                    "Expected a non-empty 'tenant_id' query parameter in the Credential ID. " +
+                    "Set ?tenant_id=<tenant> or remove it to read the tenant from the Azure secrets engine config");
+            }
             if (tenant == null) {
                 tenant = readAzureTenantFromConfig(id, vaultAddress, vaultCA, tlsSkipVerify);
                 tenantSource = "azure config";
@@ -117,7 +122,7 @@ public class CredentialResolver {
         Map<String, String> result = isAzure(type) ? extractAzureKeys(body, tenant, tenantSource) : extractKeys(body);
         // Hack to allow configuration of the principal for ssh-certificates within ServiceNow
         if (id.contains(SSH_CERT_ISSUE_PATH)) {
-            String user = extractQueryParam(id, "user");
+            String user = extractQueryParam(id, VAL_USER);
             if (user != null) {
                 result.put(VAL_USER, user);
             }
@@ -139,7 +144,7 @@ public class CredentialResolver {
             HttpEntityEnclosingRequestBase post = new HttpPost(vaultAddress + "/v1/" + stripQuery(id));
             // Extract valid_principals from the ?user= query param so Vault knows
             // which principal to issue the certificate for.
-            String principal = extractQueryParam(id, "user");
+            String principal = extractQueryParam(id, VAL_USER);
             JsonObject payload = new JsonObject();
             if (principal != null) {
                 payload.addProperty("valid_principals", principal);
@@ -291,7 +296,7 @@ public class CredentialResolver {
         System.err.println("Successfully queried Vault for Azure config: " + configPath);
 
         // Rejected here, so no dynamic credential is issued that would then fail validation.
-        String tenant = valueAndSourceFromData(extractData(body), "tenant_id").value;
+        String tenant = valueAndSourceFromData(extractData(body), VAL_TENANT_ID).value;
         if (tenant == null || tenant.trim().isEmpty()) {
             throw new RuntimeException(String.format(
                 "Expected 'tenant_id' field for credential type azure or azure_ssh_cert in config %s. " +
@@ -323,9 +328,9 @@ public class CredentialResolver {
     private Map<String, String> extractAzureKeys(String vaultResponse, String tenant, String tenantSource) {
         JsonObject data = extractData(vaultResponse);
 
-        ValueAndSource clientId = valueAndSourceFromData(data, "client_id");
+        ValueAndSource clientId = valueAndSourceFromData(data, VAL_CLIENT_ID);
         ValueAndSource secretKey = valueAndSourceFromData(data, "client_secret", "secret_key");
-        ValueAndSource tenantId = valueAndSourceFromData(data, "tenant_id");
+        ValueAndSource tenantId = valueAndSourceFromData(data, VAL_TENANT_ID);
         if (tenant == null) {
             tenant = tenantId.value;
             tenantSource = tenantId.source;
@@ -343,7 +348,8 @@ public class CredentialResolver {
         if (secretKey.value != null) {
             result.put(VAL_SECRET_KEY, secretKey.value);
         }
-        if (tenant != null) {
+        // A blank tenant from the secret is left out, so validation reports it as missing.
+        if (tenant != null && !tenant.trim().isEmpty()) {
             result.put(VAL_TENANT_ID, tenant);
         }
         return result;
@@ -357,14 +363,14 @@ public class CredentialResolver {
         // secret_key for AWS secret engine, current_password for AD secret engine
         ValueAndSource password = valueAndSourceFromData(data, "secret_key", "current_password", "password");
         ValueAndSource privateKey = valueAndSourceFromData(data, "private_key");
-        ValueAndSource passphrase = valueAndSourceFromData(data, "passphrase");
+        ValueAndSource passphrase = valueAndSourceFromData(data, VAL_PASSPHRASE);
         ValueAndSource sshCertificate = valueAndSourceFromData(data, "signed_key");
-        ValueAndSource authprotocol = valueAndSourceFromData(data, "authprotocol");
-        ValueAndSource authkey = valueAndSourceFromData(data, "authkey");
-        ValueAndSource privprotocol = valueAndSourceFromData(data, "privprotocol");
-        ValueAndSource privkey = valueAndSourceFromData(data, "privkey");
-        ValueAndSource bearer = valueAndSourceFromData(data, "bearer_token");
-        ValueAndSource contextname = valueAndSourceFromData(data, "contextname");
+        ValueAndSource authprotocol = valueAndSourceFromData(data, VAL_AUTHPROTO);
+        ValueAndSource authkey = valueAndSourceFromData(data, VAL_AUTHKEY);
+        ValueAndSource privprotocol = valueAndSourceFromData(data, VAL_PRIVPROTO);
+        ValueAndSource privkey = valueAndSourceFromData(data, VAL_PRIVKEY);
+        ValueAndSource bearer = valueAndSourceFromData(data, VAL_BEARER);
+        ValueAndSource contextname = valueAndSourceFromData(data, VAL_CONTEXTNAME);
 
         System.err.printf("Setting values from fields %s=%s, %s=%s, %s=%s, %s=%s, %s=%s, %s=%s, %s=%s, %s=%s, %s=%s, %s=%s, %s=%s%n",
                 VAL_USER, username.source,

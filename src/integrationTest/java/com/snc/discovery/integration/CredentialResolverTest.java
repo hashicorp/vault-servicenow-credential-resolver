@@ -259,6 +259,13 @@ public class CredentialResolverTest {
     }
 
     @Test
+    public void testAzureBlankTenantOverrideFails() {
+        RuntimeException e = assertThrows(RuntimeException.class,
+            () -> resolveAzure("azure/creds/missing-role?tenant_id="));
+        assertErrorContains(e, "Expected a non-empty 'tenant_id' query parameter");
+    }
+
+    @Test
     public void testAzureConfigWithoutTenantFails() {
         RuntimeException e = assertThrows(RuntimeException.class,
             () -> resolveAzure("azure-notenant/creds/snow-dynamic"));
