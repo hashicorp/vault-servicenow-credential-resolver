@@ -8,3 +8,20 @@ path "secret/*" {
 path "ssh/issue/*" {
     capabilities = [ "update", "create" ]
 }
+
+path "azure/*" {
+    capabilities = [ "read" ]
+}
+
+path "azure-notenant/*" {
+    capabilities = [ "read" ]
+}
+
+# Credentials only, so reading azure-noaccess/config is denied
+path "azure-noaccess/creds/*" {
+    capabilities = [ "read" ]
+}
+
+path "azure-standin/*" {
+    capabilities = [ "read" ]
+}
